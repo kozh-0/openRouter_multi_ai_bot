@@ -16,14 +16,19 @@ bot.command("start", (ctx) => {
 
 // Генерация и отправка видео в ответ на текстовое сообщение
 bot.on("message:text", async (ctx) => {
-  console.log(String(ctx.from.id), process.env.MY_USER_TG_ID);
+  console.log("TEXT", ctx.from);
 
   if (String(ctx.from.id) !== process.env.MY_USER_TG_ID)
-    return await ctx.reply("❌ Вы не админ *3");
+    return await ctx.reply("❌ Вы не админ 😘");
 
   await ctx.reply("🎬 Генерирую видео. Это может занять несколько минут.");
   await openRouterAI.generateKlingVideo(ctx, ctx.message.text);
   // await openRouterAI.generateSeedanceVideo(ctx, ctx.message.text);
+});
+
+bot.on("msg:sticker", async (ctx) => {
+  console.log("STICKER", ctx.from);
+  await ctx.react("👍");
 });
 
 // Обработка ошибок, чтобы бот не падал при сбоях сети
