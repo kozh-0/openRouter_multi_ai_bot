@@ -3,26 +3,54 @@ import { createWriteStream } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { InputFile, type Context } from "grammy";
-
-type VideoJob = {
-  id?: string;
-  status?: "completed" | "failed" | string;
-  error?: unknown;
-  unsigned_urls?: string[];
-};
-
-type VideoGenerationOptions = {
-  model: string;
-  duration: number;
-  filePrefix: string;
-  logPrefix: string;
-};
+import type {
+  ImageGenerationResponse,
+  ImageGenerationSettings,
+  VideoGenerationOptions,
+  VideoGenerationSettings,
+  VideoJob,
+} from "./interface.js";
 
 class OpenRouterAI {
   private readonly client: AxiosInstance;
-  private readonly defaultKlingModel = "kwaivgi/kling-v3.0-std";
-  private readonly seedanceModel = "bytedance/seedance-2.5";
+  private readonly klingOptions: VideoGenerationOptions = {
+    // model: "kwaivgi/kling-v3.0-std",
+    // model: "kwaivgi/kling-v3.0-pro",
+    model: "kwaivgi/kling-video-o1",
+    duration: 5,
+    generateAudio: true,
+    aspectRatio: "16:9",
+    filePrefix: "kling",
+    logPrefix: "Kling",
+  };
+  private readonly seedanceOptions: VideoGenerationOptions = {
+    model: "bytedance/seedance-2.5-flash",
+    duration: 4,
+    aspectRatio: "16:9",
+    generateAudio: true,
+    filePrefix: "seedance",
+    logPrefix: "Seedance",
+  };
+  private readonly veoOptions: VideoGenerationOptions = {
+    model: "google/veo-3.1",
+    duration: 4,
+    generateAudio: true,
+    aspectRatio: "16:9",
+    resolution: "720p",
+    filePrefix: "veo",
+    logPrefix: "Veo",
+  };
+  private readonly imageOptions: ImageGenerationSettings & {
+    model: string;
+    responseFormat: "url";
+  } = {
+    model: "bytedance-seed/seedream-5-5",
+    responseFormat: "url",
+    resolution: "2K",
+    outputFormat: "jpeg",
+  };
   private readonly mediaDirectory = path.resolve(process.cwd(), "media");
 
   constructor() {
@@ -38,77 +66,122 @@ class OpenRouterAI {
     });
   }
 
-  /** 50р за 5 секунд */
-  public async generateKlingVideo(ctx: Context, prompt: string): Promise<string> {
-    return this.generateVideo(ctx, prompt, {
-      model: this.defaultKlingModel,
-      duration: 5,
-      filePrefix: "kling",
-      logPrefix: "Kling",
-    });
-  }
-  /** ДОРОГО 100р за 5 секунд */
-  public async generateSeedanceVideo(ctx: Context, prompt: string): Promise<string> {
-    return this.generateVideo(ctx, prompt, {
-      model: this.seedanceModel,
-      duration: 5,
-      filePrefix: "seedance",
-      logPrefix: "Seedance",
-    });
-  }
-
-  private async generateVideo(
+  public async generateImage(
     ctx: Context,
     prompt: string,
-    options: VideoGenerationOptions,
-  ): Promise<string> {
+    reference?: string,
+    settings: ImageGenerationSettings = {},
+  ): Promise<void> {
+    const options = { ...this.imageOptions, ...settings };
     try {
-      const job = await this.createVideoJob(prompt, options);
-      console.log("job", job);
+      const { data } = await this.client.post<ImageGenerationResponse>("/images", {
+        model: options.model,
+        prompt,
+        response_format: options.responseFormat,
+        aspect_ratio: options.aspectRatio,
+        resolution: options.resolution,
+        output_format: options.outputFormat,
+        input_references: reference
+          ? [{ type: "image_url", image_url: { url: reference } }]
+          : undefined,
+      });
+      const url = data.data?.[0]?.url;
+      if (!url) throw new Error("OpenRouter не вернул ссылку на изображение");
 
-      const completedJob = await this.waitForCompletion(job.id);
-      console.log("completedJob", completedJob);
+      await ctx.replyWithPhoto(new InputFile(new URL(url), "image"), {
+        caption: this.formatGenerationCost(data.usage?.cost),
+      });
+    } catch (error) {
+      console.error(
+        "Ошибка генерации или отправки картинки",
+        axios.isAxiosError(error) ? error.response?.status : undefined,
+      );
+      await ctx.reply(`❌ Ошибка генерации или отправки картинки:\n${this.getErrorMessage(error)}`);
+    }
+  }
 
+  public async generateVideo(
+    ctx: Context,
+    prompt: string,
+    reference?: string,
+    provider: "kling" | "seedance" | "veo" = "seedance",
+    settings: Omit<VideoGenerationOptions, keyof VideoGenerationSettings> = {},
+  ): Promise<string | undefined> {
+    const defaults = {
+      kling: this.klingOptions,
+      seedance: this.seedanceOptions,
+      veo: this.veoOptions,
+    }[provider];
+    const options = { ...defaults, ...settings };
+    try {
+      const jobId = await this.createVideoJob(prompt, options, reference);
+      const completedJob = await this.waitForCompletion(jobId);
       const filePath = await this.downloadVideo(completedJob, options.filePrefix);
-      console.log("filePath", filePath);
 
+      const caption = `🎬 Готово!\nМодель: ${options.model}\n${this.formatGenerationCost(completedJob.usage?.cost)}\nПромпт: `;
+      const promptLimit = 1024 - caption.length;
+      const captionPrompt = prompt.length > promptLimit
+        ? `${prompt.slice(0, promptLimit - 1).replace(/[\uD800-\uDBFF]$/, "")}…`
+        : prompt;
       await ctx.replyWithVideo(new InputFile(filePath), {
-        caption: `🎬 Готово!\nМодель: ${options.model}\nПромпт: ${prompt}`,
+        caption: caption + captionPrompt,
         supports_streaming: true,
       });
 
       return filePath;
     } catch (error) {
-      console.error(`[${options.logPrefix}]`, error);
-      await ctx.reply(`❌ Ошибка генерации видео:\n${this.getErrorMessage(error)}`);
-      throw error;
+      const message = this.getErrorMessage(error);
+      console.error(`[${options.logPrefix}]`, message);
+      const reason = message.startsWith("No endpoints found for ")
+        ? `OpenRouter не нашёл доступного провайдера для этой модели.\n${message}`
+        : message;
+      await ctx.reply(`❌ Ошибка генерации видео (${options.model}):\n${reason}`);
     }
   }
 
   private async createVideoJob(
     prompt: string,
     options: VideoGenerationOptions,
-  ): Promise<{ id: string }> {
-    const response = await this.client.post<VideoJob>("/videos", {
+    reference?: string,
+  ): Promise<string> {
+    const frameImages = [];
+    if (reference) {
+      frameImages.push({
+        type: "image_url",
+        image_url: { url: reference },
+        frame_type: "first_frame",
+      });
+    }
+    if (options.lastFrame) {
+      frameImages.push({
+        type: "image_url",
+        image_url: { url: options.lastFrame },
+        frame_type: "last_frame",
+      });
+    }
+
+    const { data } = await this.client.post<VideoJob>("/videos", {
       model: options.model,
       prompt,
       duration: options.duration,
-      aspect_ratio: "16:9",
-      resolution: "720p",
-      audio: false,
+      aspect_ratio: options.aspectRatio ?? (reference ? undefined : "16:9"),
+      resolution: options.resolution ?? "720p",
+      generate_audio: options.generateAudio ?? false,
+      seed: options.seed,
+      frame_images: frameImages.length ? frameImages : undefined,
     });
 
-    if (!response.data.id) throw new Error("OpenRouter не вернул ID задачи");
-    return { id: response.data.id };
+    if (!data.id) throw new Error("OpenRouter не вернул ID задачи");
+    return data.id;
   }
 
   private async waitForCompletion(jobId: string): Promise<VideoJob> {
     for (let attempt = 0; attempt < 60; attempt += 1) {
-      await this.sleep(5_000);
-      const response = await this.client.get<VideoJob>(`/videos/${jobId}`);
+      await delay(5_000);
+      const { data } = await this.client.get<VideoJob>(`/videos/${jobId}`);
 
-      if (response.data.status === "completed") return response.data;
-      if (response.data.status === "failed") throw new Error(JSON.stringify(response.data.error));
+      if (data.status === "completed") return data;
+      if (data.status === "failed") throw new Error(JSON.stringify(data.error));
     }
 
     throw new Error("Превышено время ожидания генерации");
@@ -130,14 +203,18 @@ class OpenRouterAI {
     return filePath;
   }
 
-  private sleep(milliseconds: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, milliseconds));
+  private formatGenerationCost(cost: number | null | undefined): string {
+    if (typeof cost !== "number" || !Number.isFinite(cost)) {
+      return "Стоимость: OpenRouter не сообщил цену.";
+    }
+
+    const amount = cost.toLocaleString("ru-RU", { maximumSignificantDigits: 12 });
+    return `Стоимость: ${amount} USD`;
   }
 
   private getErrorMessage(error: unknown): string {
-    if (axios.isAxiosError(error)) {
-      const responseError = error.response?.data as { error?: { message?: string } } | undefined;
-      return responseError?.error?.message ?? error.message;
+    if (axios.isAxiosError<{ error?: { message?: string } }>(error)) {
+      return error.response?.data?.error?.message ?? error.message;
     }
 
     return error instanceof Error ? error.message : "Неизвестная ошибка";

@@ -1,4 +1,5 @@
 media
 dist/
+/users.txt
 node_modules
 .env
