@@ -1,5 +1,6 @@
 media
 dist/
 /users.txt
+/src/generated/prisma/
 node_modules
 .env

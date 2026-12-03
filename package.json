@@ -7,18 +7,25 @@
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "dev": "tsx watch bot.ts",
-    "build": "tsc",
+    "dev": "npm run db:generate && tsx watch bot.ts",
+    "build": "npm run db:generate && tsc",
+    "db:generate": "prisma generate",
+    "db:migrate": "prisma migrate deploy",
     "start": "npm run build && pm2 startOrRestart ecosystem.config.cjs",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "dependencies": {
+    "@prisma/adapter-pg": "^7.10.1",
+    "@prisma/client": "^7.10.1",
     "axios": "^1.21.1",
     "dotenv": "^18.0.10",
-    "grammy": "^1.46.0"
+    "grammy": "^1.46.0",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
+    "@types/pg": "^8.23.1",
+    "prisma": "^7.10.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   }

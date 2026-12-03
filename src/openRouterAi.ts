@@ -16,9 +16,9 @@ import type {
 class OpenRouterAI {
   private readonly client: AxiosInstance;
   private readonly klingOptions: VideoGenerationOptions = {
-    // model: "kwaivgi/kling-v3.0-std",
+    model: "kwaivgi/kling-v3.0-std",
     // model: "kwaivgi/kling-v3.0-pro",
-    model: "kwaivgi/kling-video-o1",
+    // model: "kwaivgi/kling-video-o1",
     duration: 5,
     generateAudio: true,
     aspectRatio: "16:9",
@@ -41,6 +41,15 @@ class OpenRouterAI {
     resolution: "720p",
     filePrefix: "veo",
     logPrefix: "Veo",
+  };
+  private readonly wanOptions: VideoGenerationOptions = {
+    model: "alibaba/wan-3.0",
+    duration: 5,
+    generateAudio: true,
+    aspectRatio: "16:9",
+    resolution: "720p",
+    filePrefix: "wan",
+    logPrefix: "Wan",
   };
   private readonly imageOptions: ImageGenerationSettings & {
     model: string;
@@ -89,7 +98,7 @@ class OpenRouterAI {
       if (!url) throw new Error("OpenRouter не вернул ссылку на изображение");
 
       await ctx.replyWithPhoto(new InputFile(new URL(url), "image"), {
-        caption: this.formatGenerationCost(data.usage?.cost),
+        caption: this.generationCaption("🖼", options.model, data.usage?.cost),
       });
     } catch (error) {
       console.error(
@@ -104,13 +113,14 @@ class OpenRouterAI {
     ctx: Context,
     prompt: string,
     reference?: string,
-    provider: "kling" | "seedance" | "veo" = "seedance",
+    provider: "kling" | "seedance" | "veo" | "wan" = "wan",
     settings: Omit<VideoGenerationOptions, keyof VideoGenerationSettings> = {},
   ): Promise<string | undefined> {
     const defaults = {
       kling: this.klingOptions,
       seedance: this.seedanceOptions,
       veo: this.veoOptions,
+      wan: this.wanOptions,
     }[provider];
     const options = { ...defaults, ...settings };
     try {
@@ -118,13 +128,8 @@ class OpenRouterAI {
       const completedJob = await this.waitForCompletion(jobId);
       const filePath = await this.downloadVideo(completedJob, options.filePrefix);
 
-      const caption = `🎬 Готово!\nМодель: ${options.model}\n${this.formatGenerationCost(completedJob.usage?.cost)}\nПромпт: `;
-      const promptLimit = 1024 - caption.length;
-      const captionPrompt = prompt.length > promptLimit
-        ? `${prompt.slice(0, promptLimit - 1).replace(/[\uD800-\uDBFF]$/, "")}…`
-        : prompt;
       await ctx.replyWithVideo(new InputFile(filePath), {
-        caption: caption + captionPrompt,
+        caption: this.generationCaption("📹", options.model, completedJob.usage?.cost),
         supports_streaming: true,
       });
 
@@ -203,13 +208,12 @@ class OpenRouterAI {
     return filePath;
   }
 
-  private formatGenerationCost(cost: number | null | undefined): string {
-    if (typeof cost !== "number" || !Number.isFinite(cost)) {
-      return "Стоимость: OpenRouter не сообщил цену.";
-    }
-
-    const amount = cost.toLocaleString("ru-RU", { maximumSignificantDigits: 12 });
-    return `Стоимость: ${amount} USD`;
+  private generationCaption(emoji: string, model: string, cost: number | null | undefined): string {
+    const price =
+      typeof cost === "number" && Number.isFinite(cost)
+        ? `${cost.toLocaleString("ru-RU", { maximumSignificantDigits: 12 })} USD`
+        : "OpenRouter не сообщил цену.";
+    return `${emoji} Готово!\nМодель: ${model}\nСтоимость: ${price}`;
   }
 
   private getErrorMessage(error: unknown): string {

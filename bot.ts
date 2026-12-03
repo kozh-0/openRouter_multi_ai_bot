@@ -1,25 +1,19 @@
 import "dotenv/config";
 import { appendFile } from "node:fs/promises";
-import axios from "axios";
-import { Bot, session, type Context, type SessionFlavor } from "grammy";
-import { openRouterAI } from "./src/openRouterAi.js";
-import { ABOUT_KEYBOARD, MENU_KEYBOARD, MODE_LABELS } from "./src/shared.js";
+import { Bot, session, type Context } from "grammy";
+import type { GenerationMode } from "./src/generated/prisma/client.js";
+import { prisma } from "./src/database.js";
+import { registerBotHandlers, type BotContext, type SessionData } from "./src/botInteractor.js";
+import { ABOUT_KEYBOARD, MODE_LABELS, menuKeyboard } from "./src/shared.js";
 
 // Проверка наличия токена
 const token = process.env.TG_TOKEN;
 if (!token) throw new Error("TG_TOKEN не найден в файле .env");
 
 // Инициализация бота
-type GenerationMode = "video" | "image";
-type SessionData = {
-  mode: GenerationMode;
-  referencePhoto?: { chatId: number; fileId: string; mode: GenerationMode };
-};
-type BotContext = Context & SessionFlavor<SessionData>;
-
 const bot = new Bot<BotContext>(token);
 const menuText = (mode: GenerationMode) =>
-  `Выбранный режим генерации: ${MODE_LABELS[mode]}.\nОтправь промпт или выбери другой режим.`;
+  `Генерирую: ${MODE_LABELS[mode]}.\nНажми на кнопку режима, чтобы переключиться.`;
 const isAdmin = async (ctx: Context): Promise<boolean> => {
   const user = ctx.from;
   if (!user) return false;
@@ -46,27 +40,50 @@ const isAdmin = async (ctx: Context): Promise<boolean> => {
 
 bot.use(
   session({
-    initial: (): SessionData => ({ mode: "image" }),
+    initial: (): SessionData => ({}),
     getSessionKey: (ctx) => ctx.from?.id.toString(),
   }),
 );
 
+bot.use(async (ctx, next) => {
+  if (ctx.from) {
+    const telegramId = BigInt(ctx.from.id);
+    const profile = {
+      username: ctx.from.username ?? null,
+      firstName: Array.from(ctx.from.first_name).slice(0, 50).join(""),
+      lastName: ctx.from.last_name
+        ? Array.from(ctx.from.last_name).slice(0, 50).join("")
+        : null,
+    };
+    ctx.dbUser = await prisma.user.upsert({
+      where: { telegramId },
+      create: { telegramId, ...profile },
+      update: profile,
+    });
+  }
+  await next();
+});
+
 // Ответ на команду /start
-bot.command("start", (ctx) => {
-  ctx.reply("Привет! Открой /menu, чтобы выбрать, что генерировать.");
-  return ctx.reply(menuText(ctx.session.mode), {
-    reply_markup: MENU_KEYBOARD,
+bot.command("start", async (ctx) => {
+  await ctx.reply("Привет! Открой /menu, чтобы выбрать, что генерировать.");
+  if (!ctx.dbUser) return;
+  const mode = ctx.dbUser.generationMode;
+  return ctx.reply(menuText(mode), {
+    reply_markup: menuKeyboard(mode),
   });
 });
 
 bot.command("menu", async (ctx) => {
   if (!(await isAdmin(ctx))) return ctx.reply("❌ Вы не админ 😘");
-  return ctx.reply(menuText(ctx.session.mode), {
-    reply_markup: MENU_KEYBOARD,
+  if (!ctx.dbUser) return;
+  const mode = ctx.dbUser.generationMode;
+  return ctx.reply(menuText(mode), {
+    reply_markup: menuKeyboard(mode),
   });
 });
 
-bot.callbackQuery(/^menu:(video|image|about|back|cancel)$/, async (ctx) => {
+bot.callbackQuery(/^menu:(toggle|video|image|about|back|cancel)$/, async (ctx) => {
   if (!(await isAdmin(ctx))) {
     await ctx.answerCallbackQuery({ text: "❌ Вы не админ 😘", show_alert: true });
     return;
@@ -83,90 +100,23 @@ bot.callbackQuery(/^menu:(video|image|about|back|cancel)$/, async (ctx) => {
       { reply_markup: ABOUT_KEYBOARD },
     );
 
-  if (action === "video" || action === "image") ctx.session.mode = action;
+  if (!ctx.dbUser) return;
+  let mode = ctx.dbUser.generationMode;
+  if (action === "video" || action === "image" || action === "toggle") {
+    const generationMode = action === "toggle" ? (mode === "video" ? "image" : "video") : action;
+    const user = await prisma.user.update({
+      where: { id: ctx.dbUser.id },
+      data: { generationMode },
+    });
+    mode = user.generationMode;
+  }
 
-  const text = menuText(ctx.session.mode);
+  const text = menuText(mode);
   if (ctx.callbackQuery.message?.text !== text)
-    await ctx.editMessageText(text, { reply_markup: MENU_KEYBOARD });
+    await ctx.editMessageText(text, { reply_markup: menuKeyboard(mode) });
 });
 
-async function generateFromPhoto(
-  ctx: BotContext,
-  fileId: string,
-  prompt: string,
-  mode: GenerationMode,
-) {
-  await ctx.reply(
-    mode === "video"
-      ? "📹 Анимирую фото. Это может занять несколько минут."
-      : "🖼 Генерирую картинку по фото.",
-  );
-  let reference: string;
-  try {
-    const file = await ctx.api.getFile(fileId);
-    if (!file.file_path) throw new Error("Telegram не вернул путь к фото");
-    const { data } = await axios.get<ArrayBuffer>(
-      `https://api.telegram.org/file/bot${token}/${file.file_path}`,
-      { responseType: "arraybuffer", timeout: 30_000 },
-    );
-    reference = `data:image/jpeg;base64,${Buffer.from(data).toString("base64")}`;
-  } catch {
-    await ctx.reply("❌ Не удалось загрузить фото из Telegram. Отправь его ещё раз.");
-    return;
-  }
-  if (mode === "video") return await openRouterAI.generateVideo(ctx, prompt, reference);
-
-  await openRouterAI.generateImage(ctx, prompt, reference);
-}
-
-bot.on("message:photo", async (ctx) => {
-  if (!(await isAdmin(ctx))) return ctx.reply("❌ Вы не админ 😘");
-
-  const photo = ctx.message.photo.at(-1);
-  if (!photo) return;
-
-  const prompt = ctx.message.caption?.trim();
-  const { mode } = ctx.session;
-  if (prompt) {
-    delete ctx.session.referencePhoto;
-    await generateFromPhoto(ctx, photo.file_id, prompt, mode);
-    return;
-  }
-
-  ctx.session.referencePhoto = { chatId: ctx.chat.id, fileId: photo.file_id, mode };
-  await ctx.reply(
-    mode === "video"
-      ? "Фото получено. Следующим сообщением опиши, что должно происходить в видео."
-      : "Фото получено. Следующим сообщением опиши, какую картинку хочешь получить.",
-  );
-});
-
-bot.on("message:text", async (ctx) => {
-  if (!(await isAdmin(ctx))) return await ctx.reply("❌ Вы не админ 😘");
-
-  const photo = ctx.session.referencePhoto;
-  if (photo?.chatId === ctx.chat.id) {
-    const prompt = ctx.message.text.trim();
-    if (!prompt) return ctx.reply("Добавь текстовый промпт к фото.");
-
-    delete ctx.session.referencePhoto;
-    await generateFromPhoto(ctx, photo.fileId, prompt, photo.mode);
-    return;
-  }
-
-  if (ctx.session.mode === "image") {
-    await ctx.reply("🖼 Генерирую картинку.");
-    await openRouterAI.generateImage(ctx, ctx.message.text);
-    return;
-  }
-
-  await ctx.reply("🎬 Генерирую видео. Это может занять несколько минут.");
-  await openRouterAI.generateVideo(ctx, ctx.message.text);
-});
-
-bot.on("msg:sticker", async (ctx) => {
-  await ctx.react("👍");
-});
+registerBotHandlers(bot, token, isAdmin);
 
 // Обработка ошибок, чтобы бот не падал при сбоях сети
 bot.catch((err) => {
